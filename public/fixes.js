@@ -134,7 +134,7 @@ async function show(tab){
 }
 setInterval(()=>{
  if(document.getElementById('extra-btn'))return;
- if(!(window.state&&state.user))return;
+ if(typeof state==='undefined'||!state.user)return;
  const b=document.createElement('button');b.id='extra-btn';b.textContent='💰 বেতন / রেজাল্ট';
  b.style.cssText='position:fixed;right:14px;bottom:14px;z-index:9998;padding:14px 18px;border-radius:999px;background:#111;color:#fff;font-weight:bold;box-shadow:0 4px 16px #0005';
  b.onclick=panel;document.body.appendChild(b);
