@@ -296,5 +296,81 @@ app.get('/api/reports', auth, (req, res) => {
   res.json(rows);
 });
 
+db.exec(`
+CREATE TABLE IF NOT EXISTS class_fees(class_id INTEGER PRIMARY KEY, amount INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS fee_payments(id INTEGER PRIMARY KEY AUTOINCREMENT, student_id INTEGER NOT NULL, month TEXT NOT NULL, amount INTEGER NOT NULL, paid_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(student_id,month));
+CREATE TABLE IF NOT EXISTS subjects(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, sort INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY AUTOINCREMENT, student_id INTEGER NOT NULL, exam TEXT NOT NULL, subject_id INTEGER NOT NULL, marks REAL NOT NULL, UNIQUE(student_id,exam,subject_id));
+`);
+if (count('subjects') === 0) {
+  const addSub = db.prepare('INSERT INTO subjects(name,sort) VALUES(?,?)');
+  ['বাংলা','ইংরেজি','গণিত','বিজ্ঞান','সমাজ','ধর্ম','আইসিটি','কৃষি','শারীরিক শিক্ষা','চারু ও কারুকলা'].forEach((n,i)=>addSub.run(n,i+1));
+}
+app.put('/api/classes/:id', auth, role('admin'), (req,res)=>{
+  const name = String(req.body.name||'').trim();
+  if(!name) return res.status(400).json({error:'নাম দাও'});
+  try{ db.prepare('UPDATE classes SET name=? WHERE id=?').run(name,Number(req.params.id)); res.json({ok:true}); }
+  catch(e){ res.status(409).json({error:'এই নামে আরেকটা ক্লাস আছে'}); }
+});
+app.delete('/api/students/:id', auth, role('admin'), (req,res)=>{
+  const id = Number(req.params.id);
+  const tx = db.transaction(()=>{
+    db.prepare('DELETE FROM attendance WHERE student_id=?').run(id);
+    db.prepare('DELETE FROM message_logs WHERE student_id=?').run(id);
+    db.prepare('DELETE FROM fee_payments WHERE student_id=?').run(id);
+    db.prepare('DELETE FROM results WHERE student_id=?').run(id);
+    db.prepare('DELETE FROM students WHERE id=?').run(id);
+  });
+  tx(); res.json({ok:true});
+});
+app.get('/api/fees', auth, role('admin','teacher'), (req,res)=>{
+  const classId=Number(req.query.classId), month=String(req.query.month||today().slice(0,7));
+  if(classAccess(req,res,classId)) return;
+  const fee=db.prepare('SELECT amount FROM class_fees WHERE class_id=?').get(classId);
+  const students=db.prepare(`SELECT s.id,s.name,s.roll,EXISTS(SELECT 1 FROM fee_payments f WHERE f.student_id=s.id AND f.month=?) AS paid FROM students s WHERE s.class_id=? ORDER BY s.roll`).all(month,classId);
+  res.json({amount:fee?fee.amount:0,month,students});
+});
+app.put('/api/fees/amount', auth, role('admin'), (req,res)=>{
+  const classId=Number(req.body.classId), amount=Number(req.body.amount);
+  if(!classId||!(amount>=0)) return res.status(400).json({error:'টাকার পরিমাণ ঠিক দাও'});
+  db.prepare('INSERT INTO class_fees(class_id,amount) VALUES(?,?) ON CONFLICT(class_id) DO UPDATE SET amount=excluded.amount').run(classId,amount);
+  res.json({ok:true});
+});
+app.post('/api/fees/toggle', auth, role('admin','teacher'), (req,res)=>{
+  const studentId=Number(req.body.studentId), month=String(req.body.month||'');
+  const st=db.prepare('SELECT class_id FROM students WHERE id=?').get(studentId);
+  if(!st||!/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({error:'তথ্য ঠিক নাই'});
+  if(classAccess(req,res,st.class_id)) return;
+  const old=db.prepare('SELECT id FROM fee_payments WHERE student_id=? AND month=?').get(studentId,month);
+  if(old) db.prepare('DELETE FROM fee_payments WHERE id=?').run(old.id);
+  else { const fee=db.prepare('SELECT amount FROM class_fees WHERE class_id=?').get(st.class_id); db.prepare('INSERT INTO fee_payments(student_id,month,amount) VALUES(?,?,?)').run(studentId,month,fee?fee.amount:0); }
+  res.json({ok:true,paid:!old});
+});
+app.get('/api/subjects', auth, (req,res)=>res.json(db.prepare('SELECT * FROM subjects ORDER BY sort').all()));
+app.put('/api/subjects', auth, role('admin'), (req,res)=>{
+  const names=Array.isArray(req.body.names)?req.body.names.slice(0,10):[];
+  const upd=db.prepare('UPDATE subjects SET name=? WHERE sort=?');
+  names.forEach((n,i)=>{ if(String(n).trim()) upd.run(String(n).trim(),i+1); });
+  res.json({ok:true});
+});
+app.get('/api/results', auth, role('admin','teacher'), (req,res)=>{
+  const classId=Number(req.query.classId), exam=String(req.query.exam||'first');
+  if(classAccess(req,res,classId)) return;
+  const students=db.prepare('SELECT id,name,roll FROM students WHERE class_id=? ORDER BY roll').all(classId);
+  const marks=db.prepare(`SELECT r.student_id AS studentId,r.subject_id AS subjectId,r.marks FROM results r JOIN students s ON s.id=r.student_id WHERE s.class_id=? AND r.exam=?`).all(classId,exam);
+  res.json({students,marks});
+});
+app.post('/api/results', auth, role('admin','teacher'), (req,res)=>{
+  const {classId,exam,records}=req.body||{};
+  if(classAccess(req,res,Number(classId))) return;
+  if(!['first','second','annual'].includes(exam)||!Array.isArray(records)) return res.status(400).json({error:'তথ্য ঠিক নাই'});
+  const up=db.prepare('INSERT INTO results(student_id,exam,subject_id,marks) VALUES(?,?,?,?) ON CONFLICT(student_id,exam,subject_id) DO UPDATE SET marks=excluded.marks');
+  const del=db.prepare('DELETE FROM results WHERE student_id=? AND exam=? AND subject_id=?');
+  const tx=db.transaction(()=>records.forEach(r=>{
+    if(r.marks===''||r.marks===null) del.run(Number(r.studentId),exam,Number(r.subjectId));
+    else if(Number(r.marks)>=0&&Number(r.marks)<=100) up.run(Number(r.studentId),exam,Number(r.subjectId),Number(r.marks));
+  }));
+  tx(); res.json({ok:true});
+});
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.listen(PORT, () => console.log(`Smart Attendance running at http://localhost:${PORT}`));
