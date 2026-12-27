@@ -119,6 +119,7 @@ function seed() {
 seed();
 
 app.use(express.json({ limit: '1mb' }));
+app.set('trust proxy', 1);
 app.use(session({
   store: new SQLiteStoreFactory({ db: 'sessions.sqlite', dir: dataDir }),
   secret: process.env.SESSION_SECRET || 'replace-this-secret-before-deployment',
